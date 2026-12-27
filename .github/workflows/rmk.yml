@@ -1,0 +1,77 @@
+name: Build RMK firmware
+
+on:
+  push:
+    paths: ["rmk/**", ".github/workflows/rmk.yml"]
+  pull_request:
+    paths: ["rmk/**", ".github/workflows/rmk.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      # The runner has clang 16, 17 and 18. bindgen (used by nrf-mpsl-sys) must use 18,
+      # older libclang versions fail with "unknown type name 'uint32_t'".
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+    defaults:
+      run:
+        working-directory: rmk
+    steps:
+      - uses: actions/checkout@v6
+
+      # p256-cortex-m4-sys (BLE crypto) compiles C code for the nRF52840
+      - name: Install ARM GCC
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libclang-18-dev
+
+      - name: Install Rust (stable + thumbv7em target)
+        run: rustup toolchain install # reads rmk/rust-toolchain.toml
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rmk
+
+      - name: Install build tools
+        run: cargo install --locked flip-link cargo-make cargo-binutils cargo-hex-to-uf2
+
+      - name: Build UF2
+        run: cargo make uf2 --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: totem-rmk-firmware
+          path: |
+            rmk/totem_dongle.uf2
+            rmk/totem_left.uf2
+            rmk/totem_right.uf2
+
+  # Keeps one "rmk-latest" release with the UF2 files of the newest master build
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: rmk-release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: rmk-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: totem-rmk-firmware
+          path: firmware
+
+      - name: Publish UF2 files
+        run: |
+          git tag -f "$TAG"
+          git push -f origin "refs/tags/$TAG"
+          notes="Built from $GITHUB_SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" firmware/*.uf2 --clobber
+            gh release edit "$TAG" --notes "$notes"
+          else
+            gh release create "$TAG" firmware/*.uf2 --verify-tag --title "RMK firmware (latest)" --notes "$notes"
+          fi
